@@ -1,0 +1,300 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: overwatch-postgres
+    environment:
+      POSTGRES_DB: overwatch
+      POSTGRES_USER: overwatch
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - overwatch-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U overwatch"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: overwatch-redis
+    command: redis-server --requirepass ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - overwatch-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  elasticsearch:
+    image: elasticsearch:8.11.0
+    container_name: overwatch-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - bootstrap.memory_lock=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    networks:
+      - overwatch-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NVIDIA_SUPPORT: ${NVIDIA_SUPPORT:-false}
+    container_name: overwatch-api
+    command: >
+      sh -c "python app/main.py"
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL}
+      - ELASTICSEARCH_URL=${ELASTICSEARCH_URL}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - MEDIA_ENCRYPTION_KEY=${MEDIA_ENCRYPTION_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - HUGGINGFACE_TOKEN=${HUGGINGFACE_TOKEN}
+      - METASPLOIT_PATH=${METASPLOIT_PATH}
+      - NMAP_PATH=${NMAP_PATH}
+      - SCTP_TEST_MODE=${SCTP_TEST_MODE}
+      - MAX_PCAP_SIZE_MB=${MAX_PCAP_SIZE_MB}
+      - LOG_LEVEL=${LOG_LEVEL}
+      - AUDIT_LOG_PATH=${AUDIT_LOG_PATH}
+      - ENFORCE_SCOPE=${ENFORCE_SCOPE}
+      - ALERT_CHANNELS=${ALERT_CHANNELS}
+      - ALERT_RECIPIENTS=${ALERT_RECIPIENTS}
+      - SMTP_SERVER=${SMTP_SERVER}
+      - SMTP_PORT=${SMTP_PORT}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL}
+      - API_TOKENS=${API_TOKENS}
+      - SS7_TEST_TARGETS=${SS7_TEST_TARGETS}
+      - CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}
+      - TF_FORCE_GPU_ALLOW_GROWTH=${TF_FORCE_GPU_ALLOW_GROWTH}
+    volumes:
+      - ./app:/app/app
+      - /data:/data
+      - /models:/models
+      - /var/log/overwatch:/var/log/overwatch
+      - /etc/overwatch:/etc/overwatch
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - overwatch-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  worker-cpu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: overwatch-worker-cpu
+    command: >
+      sh -c "celery -A workers.celery_app worker --loglevel=info --concurrency=4 --queues=cpu_tasks,default"
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL}
+      - ELASTICSEARCH_URL=${ELASTICSEARCH_URL}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - MEDIA_ENCRYPTION_KEY=${MEDIA_ENCRYPTION_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - HUGGINGFACE_TOKEN=${HUGGINGFACE_TOKEN}
+      - METASPLOIT_PATH=${METASPLOIT_PATH}
+      - NMAP_PATH=${NMAP_PATH}
+      - SCTP_TEST_MODE=${SCTP_TEST_MODE}
+      - MAX_PCAP_SIZE_MB=${MAX_PCAP_SIZE_MB}
+      - LOG_LEVEL=${LOG_LEVEL}
+      - AUDIT_LOG_PATH=${AUDIT_LOG_PATH}
+      - ENFORCE_SCOPE=${ENFORCE_SCOPE}
+      - ALERT_CHANNELS=${ALERT_CHANNELS}
+      - ALERT_RECIPIENTS=${ALERT_RECIPIENTS}
+      - SMTP_SERVER=${SMTP_SERVER}
+      - SMTP_PORT=${SMTP_PORT}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL}
+      - API_TOKENS=${API_TOKENS}
+      - SS7_TEST_TARGETS=${SS7_TEST_TARGETS}
+    volumes:
+      - ./workers:/app/workers
+      - ./app:/app/app
+      - /data:/data
+      - /models:/models
+      - /var/log/overwatch:/var/log/overwatch
+      - /etc/overwatch:/etc/overwatch
+    depends_on:
+      - redis
+      - postgres
+      - elasticsearch
+    networks:
+      - overwatch-network
+    restart: unless-stopped
+
+  worker-gpu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NVIDIA_SUPPORT: ${NVIDIA_SUPPORT:-false}
+    container_name: overwatch-worker-gpu
+    command: >
+      sh -c "celery -A workers.celery_app worker --loglevel=info --concurrency=2 --queues=gpu_tasks"
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL}
+      - ELASTICSEARCH_URL=${ELASTICSEARCH_URL}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - MEDIA_ENCRYPTION_KEY=${MEDIA_ENCRYPTION_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - HUGGINGFACE_TOKEN=${HUGGINGFACE_TOKEN}
+      - METASPLOIT_PATH=${METASPLOIT_PATH}
+      - NMAP_PATH=${NMAP_PATH}
+      - SCTP_TEST_MODE=${SCTP_TEST_MODE}
+      - MAX_PCAP_SIZE_MB=${MAX_PCAP_SIZE_MB}
+      - LOG_LEVEL=${LOG_LEVEL}
+      - AUDIT_LOG_PATH=${AUDIT_LOG_PATH}
+      - ENFORCE_SCOPE=${ENFORCE_SCOPE}
+      - ALERT_CHANNELS=${ALERT_CHANNELS}
+      - ALERT_RECIPIENTS=${ALERT_RECIPIENTS}
+      - SMTP_SERVER=${SMTP_SERVER}
+      - SMTP_PORT=${SMTP_PORT}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL}
+      - API_TOKENS=${API_TOKENS}
+      - SS7_TEST_TARGETS=${SS7_TEST_TARGETS}
+      - CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}
+      - TF_FORCE_GPU_ALLOW_GROWTH=${TF_FORCE_GPU_ALLOW_GROWTH}
+    volumes:
+      - ./workers:/app/workers
+      - ./app:/app/app
+      - /data:/data
+      - /models:/models
+      - /var/log/overwatch:/var/log/overwatch
+      - /etc/overwatch:/etc/overwatch
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    depends_on:
+      - redis
+      - postgres
+      - elasticsearch
+    networks:
+      - overwatch-network
+    restart: unless-stopped
+
+  flower:
+    image: mher/flower:1.2
+    container_name: overwatch-flower
+    command: >
+      sh -c "celery flower --broker=${REDIS_URL} --port=5555"
+    environment:
+      - CELERY_BROKER_URL=${REDIS_URL}
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+      - worker-cpu
+      - worker-gpu
+    networks:
+      - overwatch-network
+    restart: unless-stopped
+
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: overwatch-beat
+    command: >
+      sh -c "celery -A workers.celery_app beat --loglevel=info"
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL}
+      - ELASTICSEARCH_URL=${ELASTICSEARCH_URL}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - MEDIA_ENCRYPTION_KEY=${MEDIA_ENCRYPTION_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - HUGGINGFACE_TOKEN=${HUGGINGFACE_TOKEN}
+      - METASPLOIT_PATH=${METASPLOIT_PATH}
+      - NMAP_PATH=${NMAP_PATH}
+      - SCTP_TEST_MODE=${SCTP_TEST_MODE}
+      - MAX_PCAP_SIZE_MB=${MAX_PCAP_SIZE_MB}
+      - LOG_LEVEL=${LOG_LEVEL}
+      - AUDIT_LOG_PATH=${AUDIT_LOG_PATH}
+      - ENFORCE_SCOPE=${ENFORCE_SCOPE}
+      - ALERT_CHANNELS=${ALERT_CHANNELS}
+      - ALERT_RECIPIENTS=${ALERT_RECIPIENTS}
+      - SMTP_SERVER=${SMTP_SERVER}
+      - SMTP_PORT=${SMTP_PORT}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL}
+      - API_TOKENS=${API_TOKENS}
+      - SS7_TEST_TARGETS=${SS7_TEST_TARGETS}
+    volumes:
+      - ./workers:/app/workers
+      - ./app:/app/app
+      - /data:/data
+      - /models:/models
+      - /var/log/overwatch:/var/log/overwatch
+      - /etc/overwatch:/etc/overwatch
+    depends_on:
+      - redis
+      - postgres
+      - elasticsearch
+    networks:
+      - overwatch-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  elasticsearch_data:
+
+networks:
+  overwatch-network:
+    driver: bridge

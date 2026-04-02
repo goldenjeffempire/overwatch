@@ -1,0 +1,427 @@
+import pyshark
+import asyncio
+from typing import Dict, List, Any, Optional
+from datetime import datetime
+from collections import defaultdict
+from app.sdk.base import ToolWrapper
+
+class NetworkAnalyzer(ToolWrapper):
+    """Network traffic analysis and anomaly detection"""
+    
+    def __init__(self):
+        super().__init__("network_analyzer", {
+            "capture_interface": os.getenv("CAPTURE_INTERFACE", "eth0"),
+            "capture_filter": os.getenv("CAPTURE_FILTER", ""),
+            "analysis_duration_seconds": int(os.getenv("ANALYSIS_DURATION", 300)),
+            "anomaly_thresholds": {
+                "dns_query_rate": 100,  # queries per minute per host
+                "http_request_rate": 500,  # requests per minute per host
+                "connection_rate": 1000,  # connections per minute per host
+                "data_transfer_rate_mbps": 100  # MB per second per host
+            }
+        })
+        
+    async def capture_and_analyze(self, duration: Optional[int] = None) -> Dict[str, Any]:
+        """
+        Capture and analyze network traffic
+        
+        Args:
+            duration: Capture duration in seconds
+        
+        Returns:
+            Analysis results with findings
+        """
+        duration = duration or self.config["analysis_duration_seconds"]
+        
+        try:
+            # Start capture
+            capture_filter = self.config["capture_filter"]
+            
+            cap = pyshark.LiveCapture(
+                interface=self.config["capture_interface"],
+                display_filter=capture_filter,
+                use_json=True,
+                include_raw=True
+            )
+            
+            packets = []
+            
+            # Capture packets for specified duration
+            start_time = datetime.now()
+            
+            for packet in cap.sniff_continuously(packet_count=10000):
+                packets.append(packet)
+                
+                elapsed_time = (datetime.now() - start_time).total_seconds()
+                if elapsed_time >= duration and len(packets) >= 100:
+                    break
+            
+            cap.close()
+            
+            # Analyze captured packets
+            analysis_results = await self._analyze_packets(packets)
+            
+            return {
+                **analysis_results,
+                "capture_duration_seconds": elapsed_time,
+                "packets_captured": len(packets),
+                "timestamp": start_time.isoformat(),
+                "interface": self.config["capture_interface"]
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Network capture failed: {e}")
+            return {"error": str(e), "status": "failed"}
+    
+    async def analyze_pcap(self, pcap_file: str) -> Dict[str, Any]:
+        """Analyze existing PCAP file"""
+        try:
+            cap = pyshark.FileCapture(
+                pcap_file,
+                use_json=True,
+                include_raw=True
+            )
+            
+            packets = list(cap)
+            cap.close()
+            
+            analysis_results = await self._analyze_packets(packets)
+            
+            return {
+                **analysis_results,
+                "pcap_file": pcap_file,
+                "packets_analyzed": len(packets),
+                "timestamp": datetime.utcnow().isoformat()
+            }
+            
+        except Exception as e:
+            self.logger.error(f"PCAP analysis failed: {e}")
+            return {"error": str(e), "status": "failed"}
+    
+    async def _analyze_packets(self, packets: List) -> Dict[str, Any]:
+        """Analyze captured packets for anomalies"""
+        findings = []
+        statistics = {
+            "protocols": defaultdict(int),
+            "source_ips": defaultdict(int),
+            "dest_ips": defaultdict(int),
+            "top_talkers": defaultdict(int),
+            "dns_queries": defaultdict(int),
+            "http_requests": defaultdict(int),
+            "connections": defaultdict(set)
+        }
+        
+        try:
+            for packet in packets:
+                # Protocol statistics
+                if hasattr(packet, 'highest_layer'):
+                    statistics["protocols"][packet.highest_layer] += 1
+                
+                # Source and destination IPs
+                if hasattr(packet, 'ip'):
+                    statistics["source_ips"][packet.ip.src] += 1
+                    statistics["dest_ips"][packet.ip.dst] += 1
+                    
+                    # Top talkers (bytes transferred)
+                    if hasattr(packet, 'length'):
+                        statistics["top_talkers"][packet.ip.src] += int(packet.length)
+                
+                # DNS analysis
+                if hasattr(packet, 'dns'):
+                    if hasattr(packet.dns, 'qry_name'):
+                        statistics["dns_queries"][packet.dns.qry_name] += 1
+                        
+                        # Check for suspicious DNS queries
+                        suspicious_dns = await self._check_suspicious_dns(packet.dns.qry_name)
+                        if suspicious_dns:
+                            findings.append(suspicious_dns)
+                
+                # HTTP analysis
+                if hasattr(packet, 'http'):
+                    if hasattr(packet.http, 'request_uri'):
+                        statistics["http_requests"][packet.http.request_uri] += 1
+                        
+                        # Check for suspicious HTTP requests
+                        suspicious_http = await self._check_suspicious_http(packet.http)
+                        if suspicious_http:
+                            findings.append(suspicious_http)
+                
+                # Connection tracking
+                if hasattr(packet, 'ip') and hasattr(packet, 'tcp'):
+                    connection_key = f"{packet.ip.src}:{packet.tcp.srcport}-{packet.ip.dst}:{packet.tcp.dstport}"
+                    statistics["connections"][packet.ip.src].add(connection_key)
+            
+            # Check for anomalies
+            anomalies = await self._detect_anomalies(statistics)
+            findings.extend(anomalies)
+            
+            # Calculate statistics
+            total_packets = len(packets)
+            total_bytes = sum(int(packet.length) for packet in packets if hasattr(packet, 'length'))
+            
+            # Top protocols
+            top_protocols = sorted(statistics["protocols"].items(), 
+                                  key=lambda x: x[1], reverse=True)[:10]
+            
+            # Top talkers
+            top_talkers = sorted(statistics["top_talkers"].items(),
+                                key=lambda x: x[1], reverse=True)[:10]
+            
+            # Top DNS queries
+            top_dns = sorted(statistics["dns_queries"].items(),
+                            key=lambda x: x[1], reverse=True)[:10]
+            
+            return {
+                "statistics": {
+                    "total_packets": total_packets,
+                    "total_bytes": total_bytes,
+                    "bytes_per_second": total_bytes / 60 if total_packets > 0 else 0,
+                    "packets_per_second": total_packets / 60,
+                    "top_protocols": dict(top_protocols),
+                    "top_talkers": dict(top_talkers),
+                    "top_dns_queries": dict(top_dns),
+                    "unique_ips": len(statistics["source_ips"]),
+                    "unique_connections": sum(len(conns) for conns in statistics["connections"].values())
+                },
+                "findings_count": len(findings),
+                "findings": findings,
+                "anomalies_detected": len(anomalies)
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Packet analysis failed: {e}")
+            return {"statistics": {}, "findings": [], "anomalies_detected": 0}
+    
+    async def _check_suspicious_dns(self, query_name: str) -> Optional[Dict]:
+        """Check DNS query for suspicious patterns"""
+        suspicious_patterns = [
+            (r"\.onion$", "Tor hidden service domain"),
+            (r"\.xyz$", "Suspicious TLD .xyz"),
+            (r"\.top$", "Suspicious TLD .top"),
+            (r"\.win$", "Suspicious TLD .win"),
+            (r"\.biz$", "Suspicious TLD .biz"),
+            (r"\.tk$", "Free domain .tk"),
+            (r"\.ml$", "Free domain .ml"),
+            (r"\.ga$", "Free domain .ga"),
+            (r"\.cf$", "Free domain .cf"),
+            (r"\.gq$", "Free domain .gq"),
+            (r"command-and-control", "C&C domain pattern"),
+            (r"malware", "Malware domain pattern"),
+            (r"exploit", "Exploit domain pattern"),
+            (r"\.dyn$", "Dynamic DNS domain"),
+            (r"\.ddns$", "Dynamic DNS domain"),
+            (r"\.no-ip$", "Dynamic DNS domain"),
+        ]
+        
+        import re
+        for pattern, description in suspicious_patterns:
+            if re.search(pattern, query_name, re.IGNORECASE):
+                return {
+                    "id": f"dns-suspicious-{hash(query_name)}",
+                    "severity": "medium",
+                    "title": f"Suspicious DNS Query: {query_name}",
+                    "description": f"DNS query matches suspicious pattern: {description}",
+                    "category": "network_anomaly",
+                    "evidence": {
+                        "query": query_name,
+                        "pattern": pattern,
+                        "description": description
+                    }
+                }
+        
+        return None
+    
+    async def _check_suspicious_http(self, http_layer) -> Optional[Dict]:
+        """Check HTTP request for suspicious patterns"""
+        suspicious_patterns = [
+            (r"/etc/passwd", "LFI attempt"),
+            (r"\.\./", "Path traversal attempt"),
+            (r"<script>", "XSS attempt"),
+            (r"union.*select", "SQL injection attempt"),
+            (r"exec.*\(.*\)", "Command injection attempt"),
+            (r"\.php\?.*=.*\.\./", "PHP file inclusion"),
+            (r"\.\.%2f", "URL encoded path traversal"),
+            (r"\.\.%5c", "URL encoded path traversal"),
+            (r"\.\.%255c", "Double URL encoded path traversal"),
+        ]
+        
+        import re
+        if hasattr(http_layer, 'request_uri'):
+            request_uri = http_layer.request_uri
+            
+            for pattern, description in suspicious_patterns:
+                if re.search(pattern, request_uri, re.IGNORECASE):
+                    return {
+                        "id": f"http-suspicious-{hash(request_uri)}",
+                        "severity": "high",
+                        "title": f"Suspicious HTTP Request: {request_uri}",
+                        "description": f"HTTP request matches attack pattern: {description}",
+                        "category": "network_anomaly",
+                        "evidence": {
+                            "uri": request_uri,
+                            "pattern": pattern,
+                            "description": description
+                        }
+                    }
+        
+        return None
+    
+    async def _detect_anomalies(self, statistics: Dict) -> List[Dict]:
+        """Detect network anomalies from statistics"""
+        anomalies = []
+        thresholds = self.config["anomaly_thresholds"]
+        
+        # Check DNS query rate anomalies
+        for domain, count in statistics["dns_queries"].items():
+            if count > thresholds["dns_query_rate"]:
+                anomalies.append({
+                    "id": f"anomaly-dns-rate-{hash(domain)}",
+                    "severity": "medium",
+                    "title": f"High DNS Query Rate: {domain}",
+                    "description": f"Domain {domain} has {count} queries (threshold: {thresholds['dns_query_rate']})",
+                    "category": "rate_anomaly",
+                    "evidence": {
+                        "domain": domain,
+                        "query_count": count,
+                        "threshold": thresholds["dns_query_rate"]
+                    }
+                })
+        
+        # Check connection rate anomalies
+        for ip, connections in statistics["connections"].items():
+            connection_count = len(connections)
+            if connection_count > thresholds["connection_rate"]:
+                anomalies.append({
+                    "id": f"anomaly-connection-rate-{hash(ip)}",
+                    "severity": "high",
+                    "title": f"High Connection Rate: {ip}",
+                    "description": f"IP {ip} has {connection_count} connections (threshold: {thresholds['connection_rate']})",
+                    "category": "rate_anomaly",
+                    "evidence": {
+                        "ip": ip,
+                        "connection_count": connection_count,
+                        "threshold": thresholds["connection_rate"]
+                    }
+                })
+        
+        # Check data transfer anomalies
+        for ip, bytes_transferred in statistics["top_talkers"].items():
+            mbps = bytes_transferred / (1024 * 1024) / 60  # Convert to MB per second
+            if mbps > thresholds["data_transfer_rate_mbps"]:
+                anomalies.append({
+                    "id": f"anomaly-data-rate-{hash(ip)}",
+                    "severity": "high",
+                    "title": f"High Data Transfer Rate: {ip}",
+                    "description": f"IP {ip} transferred {mbps:.2f} MB/s (threshold: {thresholds['data_transfer_rate_mbps']} MB/s)",
+                    "category": "rate_anomaly",
+                    "evidence": {
+                        "ip": ip,
+                        "data_rate_mbps": mbps,
+                        "threshold": thresholds["data_transfer_rate_mbps"]
+                    }
+                })
+        
+        # Check for port scanning patterns
+        if len(statistics["connections"]) > 0:
+            avg_connections_per_ip = sum(len(conns) for conns in statistics["connections"].values()) / len(statistics["connections"])
+            
+            if avg_connections_per_ip > 50:  # Arbitrary threshold for port scanning
+                anomalies.append({
+                    "id": "anomaly-port-scanning",
+                    "severity": "high",
+                    "title": "Possible Port Scanning Activity",
+                    "description": f"Average connections per IP: {avg_connections_per_ip:.2f}",
+                    "category": "scanning_anomaly",
+                    "evidence": {
+                        "avg_connections_per_ip": avg_connections_per_ip,
+                        "threshold": 50,
+                        "total_unique_ips": len(statistics["connections"])
+                    }
+                })
+        
+        return anomalies
+    
+    async def real_time_monitor(self, duration: int = 300) -> Dict[str, Any]:
+        """Real-time network monitoring with anomaly detection"""
+        try:
+            anomalies = []
+            alerts = []
+            
+            # Start capture with callback
+            cap = pyshark.LiveCapture(
+                interface=self.config["capture_interface"],
+                display_filter=self.config["capture_filter"],
+                use_json=True
+            )
+            
+            start_time = datetime.now()
+            
+            def packet_callback(packet):
+                nonlocal anomalies, alerts
+                
+                # Check packet for immediate threats
+                threat = self._check_immediate_threat(packet)
+                if threat:
+                    alerts.append({
+                        **threat,
+                        "timestamp": datetime.now().isoformat(),
+                        "packet_summary": str(packet)
+                    })
+                
+                # Check for DDoS patterns
+                if hasattr(packet, 'ip'):
+                    ddos_check = self._check_ddos_pattern(packet)
+                    if ddos_check:
+                        anomalies.append(ddos_check)
+            
+            # Apply callback
+            cap.apply_on_packets(packet_callback, timeout=duration)
+            cap.close()
+            
+            return {
+                "monitoring_duration_seconds": duration,
+                "alerts_generated": len(alerts),
+                "anomalies_detected": len(anomalies),
+                "alerts": alerts[:10],  # Limit to 10 most recent
+                "anomalies": anomalies[:10],
+                "start_time": start_time.isoformat(),
+                "end_time": datetime.now().isoformat()
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Real-time monitoring failed: {e}")
+            return {"error": str(e), "status": "failed"}
+    
+    def _check_immediate_threat(self, packet) -> Optional[Dict]:
+        """Check packet for immediate threats"""
+        # Check for known attack signatures
+        if hasattr(packet, 'tcp'):
+            # SYN flood detection
+            if hasattr(packet.tcp, 'flags_syn') and packet.tcp.flags_syn == '1':
+                if hasattr(packet.tcp, 'flags_ack') and packet.tcp.flags_ack == '0':
+                    return {
+                        "type": "syn_flood",
+                        "severity": "high",
+                        "description": "SYN flood packet detected",
+                        "source": getattr(packet, 'ip.src', 'unknown'),
+                        "destination": getattr(packet, 'ip.dst', 'unknown'),
+                        "source_port": packet.tcp.srcport,
+                        "destination_port": packet.tcp.dstport
+                    }
+        
+        # Check for malformed packets
+        if hasattr(packet, 'malformed'):
+            return {
+                "type": "malformed_packet",
+                "severity": "medium",
+                "description": "Malformed packet detected",
+                "source": getattr(packet, 'ip.src', 'unknown'),
+                "destination": getattr(packet, 'ip.dst', 'unknown')
+            }
+        
+        return None
+    
+    def _check_ddos_pattern(self, packet) -> Optional[Dict]:
+        """Check for DDoS attack patterns"""
+        # This is a simplified example - real DDoS detection would be more complex
+        return None
